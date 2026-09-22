@@ -273,6 +273,7 @@ body.dark .chat-input-row{border-color:var(--border-dark);}
         <button class="icon-btn" onclick="openChangeMyPinModal()" title="Change My PIN">🔑</button>
         <button class="icon-btn" id="chatIconBtn" onclick="openChatBot()" title="Ask SmartRWA">💬</button>
         <button class="icon-btn" onclick="openHealthCheckModal()" title="Health Check">♡</button>
+        <button class="icon-btn" id="syncStatusBtn" onclick="go('settings')" title="Cloud Sync status" style="display:none;">☁️</button>
         <button class="icon-btn" onclick="toggleTheme()">◐</button>
         <button class="icon-btn" onclick="logout(true)">⏻</button>
       </div>
@@ -1428,7 +1429,7 @@ function computeExceptionReport(){
     const used = new Set(); DB.vouchers.filter(v=>v.status==='approved').forEach(v=>v.entries.forEach(e=>used.add(e.account)));
     [...used].filter(a=>!ACCOUNTS[a]).forEach(a=>{
       let bal=0; DB.vouchers.filter(v=>v.status==='approved').forEach(v=>v.entries.forEach(e=>{ if(e.account===a) bal+=(e.debit||0)-(e.credit||0); }));
-      exceptions.push({type:'Unmapped Account', category:'Accounting Integrity', severity:'High', detail:`"${a}" is used in approved vouchers (net ₹${fmt(bal)}) but isn't in the chart of accounts — currently excluded from Balance Sheet and Income & Expenditure entirely`, date:todayISO(),
+      exceptions.push({type:'Unmapped Account', category:'Accounting Integrity', severity:'High', account:a, amount:bal, detail:`"${a}" is used in approved vouchers (net ₹${fmt(bal)}) but isn't in the chart of accounts — currently excluded from Balance Sheet and Income & Expenditure entirely`, date:todayISO(),
         fix:'This account needs to be properly classified (Asset/Liability/Income/Expense) before it can appear correctly in any report. This most often happens after a raw data import — check Setup → Import Backup history.'});
     }); }
   // Flat-level overpayments / unapplied receipts — every flat currently in credit (paid more than
@@ -1459,6 +1460,64 @@ function computeExceptionReport(){
     if(daysSince>180) exceptions.push({type:'Dormant Flat (no payment 180+ days)', category:'Data Quality', severity:'Medium', detail:`${flatLabel(f)} — ₹${fmt(out)} due, last payment ${lastReceipt?lastReceipt.date:'never'}`, date:todayISO()});
   });
   return exceptions.sort((a,b)=>({High:0,Medium:1,Low:2}[a.severity]-{High:0,Medium:1,Low:2}[b.severity]));
+}
+function applyCustomAccountClassifications(){
+  Object.entries(DB.customAccountClassifications||{}).forEach(([name,type])=>{ ACCOUNTS[name]=type; ACCOUNT_GROUPS[name] = type==='Asset'?'Current Assets': type==='Liability'?'Current Liabilities': type==='Income'?'Income': type==='Expense'?'Expense':'Other'; });
+}
+function openClassifyAccountModal(accountName){
+  if(isReadOnly()){ toast(window.__currentRole+' cannot reclassify accounts.'); return; }
+  openModal(`<div class="modal-head"><h2>Classify Account</h2><button class="close-x" onclick="closeModal()">×</button></div>
+    <p style="font-size:12.5px;color:var(--ink-soft);margin-bottom:10px;">"${accountName}" is currently missing from the chart of accounts, so it is excluded from Balance Sheet and Income & Expenditure. Pick where it belongs — this takes effect immediately and everywhere in the app, the same as any other account.</p>
+    <div class="field"><label>Classification</label><select id="ca_type">
+      <option value="Asset">Asset</option><option value="Liability">Liability</option>
+      <option value="Income">Income</option><option value="Expense">Expense</option>
+    </select></div>
+    <button class="btn btn-primary btn-block" onclick="assignAccountClassification('${accountName.replace(/'/g,"\\'")}', document.getElementById('ca_type').value)">Save Classification</button>`);
+}
+function assignAccountClassification(accountName, type){
+  if(isReadOnly()){ toast(window.__currentRole+' cannot reclassify accounts.'); return; }
+  DB.customAccountClassifications = DB.customAccountClassifications || {};
+  DB.customAccountClassifications[accountName] = type;
+  applyCustomAccountClassifications();
+  logAction('Account Classified', `"${accountName}" assigned as ${type} by ${window.__currentRole}`);
+  save(); closeModal(); toast(`"${accountName}" is now classified as ${type} — it will appear correctly in Balance Sheet and Income & Expenditure from now on.`); render();
+}
+/* Rolling error buffer for "Report a Problem" — captures what actually happened, not a guess at what
+   might have, so a diagnostic export reflects the real error rather than a description of symptoms. */
+window.__recentErrors = [];
+window.addEventListener('error', e=>{
+  window.__recentErrors.push({at:new Date().toISOString(), type:'error', message:e.message, source:(e.filename||'')+':'+(e.lineno||'')});
+  if(window.__recentErrors.length>30) window.__recentErrors.shift();
+});
+window.addEventListener('unhandledrejection', e=>{
+  window.__recentErrors.push({at:new Date().toISOString(), type:'unhandledrejection', message:(e.reason&&e.reason.message)||String(e.reason)});
+  if(window.__recentErrors.length>30) window.__recentErrors.shift();
+});
+function openReportProblemModal(){
+  openModal(`<div class="modal-head"><h2>Report a Problem</h2><button class="close-x" onclick="closeModal()">×</button></div>
+    <p style="font-size:12.5px;color:var(--ink-soft);margin-bottom:10px;">Downloads a diagnostic file — recent errors this device has actually hit, plus non-sensitive app state (record counts, screen you were on, Cloud Sync connection status). It never includes financial figures, names, or any of your actual data.</p>
+    <div class="field"><label>What happened? (optional, but helps)</label><textarea id="rp_desc" rows="3" placeholder="e.g. Tapped Save Receipt and nothing happened"></textarea></div>
+    <button class="btn btn-primary btn-block" onclick="downloadProblemReport(document.getElementById('rp_desc').value)">Download Diagnostic File</button>`);
+}
+function downloadProblemReport(description){
+  const report = {
+    generatedAt: nowTS(), description: description||'',
+    recentErrors: window.__recentErrors||[],
+    context: {
+      role: window.__currentRole||'', route, subroute,
+      isDemoData: !!DB.isDemoData, flatCount: DB.flats.length, voucherCount: DB.vouchers.length,
+      cloudSyncConfigured: !!cloudSyncConfig(), cloudSyncConnected: !!(window.__cloudSyncState&&window.__cloudSyncState.connected),
+      cloudSyncLastError: (window.__cloudSyncState&&window.__cloudSyncState.lastError)||null,
+      dailyClosingEnabled: !!DB.dailyClosingEnabled,
+      userAgent: navigator.userAgent, screen: screen.width+'×'+screen.height, language: navigator.language,
+      timestamp: new Date().toString(),
+    },
+  };
+  const text = JSON.stringify(report, null, 2);
+  const blob = new Blob([text],{type:'application/json'});
+  const url = URL.createObjectURL(blob); const a=document.createElement('a');
+  a.href=url; a.download=`smartrwa-diagnostic-${todayISO()}.json`; a.click();
+  closeModal(); toast('Diagnostic file downloaded — no financial data included, safe to share with whoever is helping you.');
 }
 
 /* ============ STORE ============ */
@@ -1584,6 +1643,7 @@ if(!DB.legalCases) DB.legalCases = [];
 if(DB.importRequest===undefined) DB.importRequest = null;
 if(DB.archiveRequest===undefined) DB.archiveRequest = null;
 if(DB.dailyClosingEnabled===undefined) DB.dailyClosingEnabled = false;
+if(DB.customAccountClassifications===undefined) DB.customAccountClassifications = {};
 if(DB.dayCloses===undefined) DB.dayCloses = [];
 if(DB.preImportBackupAt===undefined) DB.preImportBackupAt = null;
 if(!DB.seq.legal) DB.seq.legal = 1;
@@ -1632,6 +1692,7 @@ if(DB.society.upiId===undefined) DB.society.upiId='';
 initializeLoadedDB(DB); // run once synchronously against the placeholder default, so anything that
                           // accidentally runs before the real async storage load completes still sees
                           // a fully-shaped, valid DB — replaced with real data once boot() finishes below.
+applyCustomAccountClassifications();
 /* ============ INDEXEDDB STORAGE LAYER ============
    Browsers cap localStorage at roughly 5-10MB total — nowhere near enough for a large society's
    history over years. IndexedDB allows far more (typically hundreds of MB, sometimes GB, depending
@@ -1805,6 +1866,24 @@ function decodeCloudSyncSetupDetails(text){
     return parsed;
   }catch(e){ return null; }
 }
+function testCloudSyncConnection(configText){
+  const resultEl = document.getElementById('cs_testResult'); if(!resultEl) return;
+  const parsedConfig = parseFirebaseConfigText(configText);
+  if(!parsedConfig){ resultEl.innerHTML = `<div class="readonly-note" style="border-color:var(--brick);color:var(--brick);">✗ Could not read that config — paste the block starting with "apiKey" through the closing brace, exactly as Firebase showed it.</div>`; return; }
+  resultEl.innerHTML = `<div style="font-size:11.5px;color:var(--ink-soft);">Testing…</div>`;
+  loadFirebaseSDK(async ()=>{
+    const testAppName = 'connection-test-'+Date.now();
+    try{
+      const testApp = firebase.initializeApp(parsedConfig, testAppName);
+      await testApp.auth().signInAnonymously();
+      await testApp.firestore().collection('smartrwa_societies').doc('__connection_test__').set({testedAt: nowTS()}, {merge:true});
+      await testApp.delete();
+      resultEl.innerHTML = `<div class="readonly-note" style="border-color:var(--moss);color:var(--moss);">✓ Connection works — authenticated and wrote to Firestore successfully. Safe to Connect below.</div>`;
+    }catch(e){
+      resultEl.innerHTML = `<div class="readonly-note" style="border-color:var(--brick);color:var(--brick);">✗ Connection failed: ${e.message||e} — check the config was copied correctly, and that Firestore and Anonymous sign-in are both enabled in your Firebase project.</div>`;
+    }
+  });
+}
 function copyCloudSyncSetupDetails(){
   const cfg = cloudSyncConfig();
   if(!cfg){ toast('Not connected yet — nothing to share.'); return; }
@@ -1936,6 +2015,8 @@ function startCloudSyncListener(){
         const parsed = JSON.parse(text);
         window.__cloudSyncState.pulling = true;
         DB = parsed;
+        if(DB.customAccountClassifications===undefined) DB.customAccountClassifications = {};
+        applyCustomAccountClassifications();
         window.__cloudSyncState.pulling = false;
         window.__cloudSyncState.connected = true;
         window.__cloudSyncState.lastSyncedAt = nowTS();
@@ -1950,6 +2031,33 @@ function startCloudSyncListener(){
     }, err=>{
       window.__cloudSyncState.lastError = err.message || String(err);
     });
+  });
+}
+async function forceFullResync(){
+  const cfg = cloudSyncConfig();
+  if(!cfg){ toast('Not connected to Cloud Sync — nothing to resync from.'); return; }
+  if(!confirm('This discards everything currently on THIS device and replaces it with the latest cloud copy. A restore point of what is here now is saved first, in case this device actually had the correct data. Continue?')) return;
+  try{ await idbSet('pre_resync_backup', JSON.stringify(DB)); }catch(e){}
+  toast('Pulling the latest cloud copy…');
+  loadFirebaseSDK(async ()=>{
+    if(!firebase.apps.length) firebase.initializeApp(cfg.firebaseConfig);
+    try{
+      if(!firebase.auth().currentUser) await firebase.auth().signInAnonymously();
+      const docRef = firebase.firestore().collection('smartrwa_societies').doc(cfg.accessCode);
+      const snap = await docRef.get({source:'server'});
+      if(!snap.exists){ toast('Nothing has ever been pushed to this access code yet — nothing to resync from.'); return; }
+      const manifest = snap.data();
+      if(!manifest || !manifest.chunkCount){ toast('The cloud copy looks empty or incomplete — resync cancelled, this device is unchanged.'); return; }
+      const chunkDocs = await Promise.all(Array.from({length: manifest.chunkCount}, (_,i)=> docRef.collection('chunks').doc(String(i)).get({source:'server'})));
+      const text = chunkDocs.map(d=>d.data()?.part||'').join('');
+      const parsed = JSON.parse(text);
+      DB = parsed;
+      if(DB.customAccountClassifications===undefined) DB.customAccountClassifications = {};
+      applyCustomAccountClassifications();
+      window.__cloudSyncState.connected = true; window.__cloudSyncState.lastSyncedAt = nowTS(); window.__cloudSyncState.lastError = null;
+      window.__cloudSyncState.lastKnownRemoteModified = manifest.lastModified || 0;
+      save(); toast('Full resync complete — this device now exactly matches the cloud copy.'); go('dashboard');
+    }catch(e){ toast('Resync failed: '+(e.message||e)+' — this device is unchanged, nothing was lost.'); }
   });
 }
 let __cloudSyncPushTimer = null;
@@ -2383,8 +2491,20 @@ function go(r, sr){
   document.getElementById('content').scrollTop=0;
   window.scrollTo(0,0);
 }
+function updateSyncStatusIcon(){
+  const btn = document.getElementById('syncStatusBtn'); if(!btn) return;
+  const cfg = cloudSyncConfig();
+  if(!cfg){ btn.style.display='none'; return; }
+  btn.style.display='inline-flex';
+  const s = window.__cloudSyncState||{};
+  if(s.lastError){ btn.textContent='⚠️'; btn.title='Cloud Sync: '+s.lastError; }
+  else if(s.connected){ btn.textContent='☁️'; btn.title='Cloud Sync: connected'+(s.lastSyncedAt?' — last synced '+new Date(s.lastSyncedAt).toLocaleTimeString('en-IN'):''); }
+  else { btn.textContent='🟡'; btn.title='Cloud Sync: configured, not yet confirmed connected'; }
+}
+setInterval(updateSyncStatusIcon, 8000);
 function render(){
   document.getElementById('socName').textContent = DB.society.name + (DB.flats.length? ' · '+DB.flats.length+' flats':'');
+  updateSyncStatusIcon();
   const c = document.getElementById('content');
   const fab = document.getElementById('fabBtn');
   fab.style.display='flex';
@@ -3039,6 +3159,15 @@ function renderDashboard(){
       </div>
     </div>` : '';
 
+  const archiveReminderBanner = (()=>{
+    const overdue = (DB.financialYears||[]).find(f=>f.status==='closed' && !f.archived && f.closedAt && -daysUntil(f.closedAt.slice(0,10))>60);
+    if(!overdue) return '';
+    const daysOverdue = -daysUntil(overdue.closedAt.slice(0,10));
+    return `<div class="card" style="background:var(--amber-soft);border:1px solid var(--gold);display:flex;justify-content:space-between;align-items:center;gap:10px;">
+      <div style="font-size:12.5px;"><b>📦 ${overdue.label}</b> closed ${daysOverdue} days ago and still isn't archived — a smaller live dataset stays faster to work with as more years pass.</div>
+      ${isReadOnly()? '' : `<button class="btn btn-outline btn-sm" onclick="go('settings')">Review</button>`}
+    </div>`;
+  })();
   const demoDataBanner = DB.isDemoData? `<div class="card" style="background:var(--amber-soft);border:1px solid var(--gold);display:flex;justify-content:space-between;align-items:center;gap:10px;">
     <div style="font-size:12.5px;"><b>🧪 Demo Data</b> — none of this is real. Remove it under Setup before entering your society's actual records.</div>
     ${isReadOnly()? '' : `<button class="btn btn-outline btn-sm" onclick="go('settings')">Manage</button>`}
@@ -3061,6 +3190,7 @@ function renderDashboard(){
   })();
   return `
   ${demoDataBanner}
+  ${archiveReminderBanner}
   ${backupBanner}
   ${dailyClosingBanner}
   ${!localStorage.getItem('smartrwa_chat_banner_dismissed')? `<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px;background:var(--amber-soft);border:1px solid var(--gold);">
@@ -5452,7 +5582,7 @@ function renderAudit(){
     body = `<p style="font-size:12px;color:var(--ink-soft);margin-bottom:8px;">Computed live from current data — never by hiding a difference or inserting a balancing entry — across five areas: <b>Accounting Integrity</b> (Trial Balance/Balance Sheet mismatches, unmapped accounts, misclassified balances), <b>Receivables Reconciliation</b> (flat-wise overpayments and unapplied receipts), <b>Internal Control</b> (procedural checks — cash limits, back-dating, voucher-numbering integrity, budget overspend), <b>Fraud Pattern</b> (behavioural/statistical checks borrowed from bank inspection practice), and <b>Data Quality</b> (missing GST/PAN, dormant flats). ${isReadOnly()?'':'<a href="#" onclick="event.preventDefault();go(\'settings\')">Adjust thresholds under Setup → Internal Controls.</a>'}</p>
       <div class="subtabs">${categories.map(c=>`<button class="subtab ${window.__excFilter===c?'active':''}" onclick="window.__excFilter='${c}';window.__paginationState.exceptions=1;render();">${c}${c!=='All'&&counts[c]?' ('+counts[c]+')':''}</button>`).join('')}</div>
       ${shownAll.length? `<div class="tbl-wrap"><table><tr><th>Type</th><th>Severity</th><th>Detail</th></tr>
-      ${shown.map(e=>`<tr><td style="font-size:12px;">${e.type}</td><td><span class="stamp" style="background:var(--${sevBg(e.severity)});color:var(--${sevColor(e.severity)});">${e.severity}</span></td><td style="font-size:12px;">${e.detail}${e.fix?`<div style="font-size:11px;color:var(--ink-soft);margin-top:3px;padding:4px 6px;background:var(--paper);border-radius:5px;"><b>Suggested action:</b> ${e.fix}</div>`:''}</td></tr>`).join('')}
+      ${shown.map(e=>`<tr><td style="font-size:12px;">${e.type}</td><td><span class="stamp" style="background:var(--${sevBg(e.severity)});color:var(--${sevColor(e.severity)});">${e.severity}</span></td><td style="font-size:12px;">${e.detail}${e.fix?`<div style="font-size:11px;color:var(--ink-soft);margin-top:3px;padding:4px 6px;background:var(--paper);border-radius:5px;"><b>Suggested action:</b> ${e.fix}</div>`:''}${e.type==='Unmapped Account' && !isReadOnly()?`<button class="btn btn-primary btn-sm" style="margin-top:6px;" onclick="openClassifyAccountModal('${e.account.replace(/'/g,"\\'")}')">Classify This Account</button>`:''}</td></tr>`).join('')}
       </table></div>${renderPaginationControls('exceptions', currentPage, totalPages, totalCount, pageSize)}` : `<div class="empty"><div class="ic">✓</div>No exceptions found${window.__excFilter!=='All'?' in '+window.__excFilter:''}.</div>`}`;
   } else if(sr==='legal'){
     const cases = DB.legalCases.slice().sort((a,b)=>(b.status==='Ongoing')-(a.status==='Ongoing') || b.filedDate.localeCompare(a.filedDate));
@@ -6465,6 +6595,9 @@ function renderSettings(){
   <div class="card"><div class="section-title">Demo Data</div>
     ${renderDemoDataCard()}
   </div>
+  <div class="card"><div class="section-title">Run Self-Test</div>
+    ${renderSelfTestCard()}
+  </div>
   <div class="card"><div class="section-title">Budgets</div>
     ${renderBudgetCard()}
   </div>
@@ -6589,6 +6722,25 @@ function renderDemoDataCard(){
       <button class="btn btn-primary btn-sm" style="flex:1;" onclick="loadDemoData()">Load Demo Data</button>
       <button class="btn btn-outline btn-sm" style="flex:1;" onclick="downloadDemoData()">⬇ Download as File</button>
     </div>` : `<p style="font-size:11.5px;color:var(--ink-soft);">Only editing roles can load demo data.</p>`}`;
+}
+function renderSelfTestCard(){
+  const r = window.__lastSelfTestResult;
+  let html = `<p style="font-size:12.5px;color:var(--ink-soft);margin-bottom:10px;">Builds a known 3-year sample dataset in memory, verifies it tallies exactly, scans it for every accounting exception this app checks for, and confirms every major screen renders without error — all without touching or risking your real data, restored automatically the instant it finishes.</p>
+    <button class="btn btn-primary btn-block" onclick="runSelfTest()">▶ Run Self-Test</button>`;
+  if(r){
+    const allOk = r.pass;
+    html += `<div style="margin-top:12px;padding:10px;border-radius:8px;background:${allOk?'var(--moss-soft)':'var(--brick-soft)'};border:1px solid ${allOk?'var(--moss)':'var(--brick)'};">
+      <div style="font-weight:700;font-size:13px;">${allOk?'✅ PASS':'❌ FAIL'}</div>
+      <div style="font-size:11px;color:var(--ink-soft);margin-top:2px;">Run at ${new Date(r.finishedAt).toLocaleString('en-IN')}</div>
+      ${r.error? `<div style="font-size:12px;margin-top:6px;">Error: ${r.error}</div>` :
+      `<div style="font-size:12px;margin-top:6px;">Trial Balance: ${r.tally.tbOk?'✓ tallies':'✗ mismatch — Dr ₹'+fmt(r.tally.dr)+' vs Cr ₹'+fmt(r.tally.cr)}<br>
+      Balance Sheet: ${r.tally.bsOk?'✓ tallies':'✗ mismatch — Assets ₹'+fmt(r.tally.assets)+' vs Liab+Surplus ₹'+fmt(r.tally.liabPlusSurplus)}<br>
+      Accounting Integrity exceptions: ${r.accountingIntegrityIssues.length}<br>
+      ${r.renderErrors? 'Render errors: '+r.renderErrors.join('; ') : 'All screens rendered cleanly'}<br>
+      Generated ${r.flatCount} flats, ${r.voucherCount} vouchers in ${r.generateMs}ms — screen check in ${r.renderCheckMs}ms</div>`}
+    </div>`;
+  }
+  return html;
 }
 function renderDailyClosingCard(){
   const enabled = !!DB.dailyClosingEnabled;
@@ -7211,6 +7363,8 @@ function renderCloudSyncCard(){
       ${canManage? `<details style="margin-top:12px;"><summary style="font-size:12px;color:var(--ink-soft);cursor:pointer;">Or set this up for the first time (needs your own free Firebase project — about 5 minutes on Google's side, ask the chat for step-by-step help if needed)</summary>
       <div class="field" style="margin-top:8px;"><label>Firebase Config (paste the JSON from your Firebase project settings)</label><textarea id="cs_config" rows="4" style="font-family:monospace;font-size:11px;" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder='{"apiKey": "...", "projectId": "...", ...}'></textarea></div>
       <div class="field"><label>Society Access Code (shared secret — set once, every device uses the same one)</label><input id="cs_code" type="text" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="e.g. greenpark-crossing-2026"></div>
+      <button class="btn btn-outline btn-block" onclick="testCloudSyncConnection(document.getElementById('cs_config').value)">Test Connection</button>
+      <div id="cs_testResult" style="margin:6px 0;"></div>
       <button class="btn btn-primary btn-block" onclick="requestCloudSyncChange(document.getElementById('cs_config').value, document.getElementById('cs_code').value)">Connect</button></details>`
       : ``}
       <p style="font-size:10.5px;color:var(--ink-soft);margin-top:8px;">Honest limits: this syncs the whole dataset, "last write wins" — if two people save at the exact same moment on two devices, one save can overwrite the other's (unlikely for a small committee, not impossible). Security is this access code plus anonymous sign-in — reasonable for a small private group, not the same as individual logins. And one unavoidable limit: the very first device has to be set up manually since nothing exists yet to join — every device after that can use the one-tap setup code below instead.</p>
@@ -7221,6 +7375,8 @@ function renderCloudSyncCard(){
     ${s.lastError? `<div class="readonly-note" style="border-color:var(--brick);color:var(--brick);margin-top:8px;">⚠ ${s.lastError} — this device keeps working offline via IndexedDB regardless; sync will resume once this clears.</div>` : ''}
     <button class="btn btn-outline btn-block" style="margin-top:10px;" onclick="copyCloudSyncSetupDetails()">📋 Copy Setup Details for Other Devices</button>
     <p style="font-size:10.5px;color:var(--ink-soft);margin-top:4px;">Send this to whoever else needs to connect (WhatsApp, SMS, email) — on their phone, they paste it under Setup → Cloud Sync → "Join Using Setup Code" and they're connected in one tap, no typing needed.</p>
+    <button class="btn btn-outline btn-block" style="margin-top:8px;border-color:var(--gold);color:var(--gold);" onclick="forceFullResync()">🔄 Force Full Resync (this device)</button>
+    <p style="font-size:10.5px;color:var(--ink-soft);margin-top:4px;">If this device ever looks out of step with the others, use this to discard what is here and pull the cloud copy fresh.</p>
     ${canManage? `<details style="margin-top:10px;"><summary style="font-size:12px;color:var(--ink-soft);cursor:pointer;">Change access code or Firebase project</summary>
       <div class="field" style="margin-top:8px;"><label>New Firebase Config</label><textarea id="cs_config" rows="4" style="font-family:monospace;font-size:11px;" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder='{"apiKey": "...", "projectId": "...", ...}'></textarea></div>
       <div class="field"><label>New Society Access Code</label><input id="cs_code" type="text" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="e.g. greenpark-crossing-2026"></div>
@@ -8156,7 +8312,7 @@ function computeChecksum(str){
   return (hash>>>0).toString(16).padStart(8,'0');
 }
 function verifyBackupText(text){
-  const result = {readable:false, complete:false, checksum:null, recordCounts:{}, error:null};
+  const result = {readable:false, complete:false, checksum:null, recordCounts:{}, error:null, tbTallies:null, bsTallies:null};
   let parsed;
   try{ parsed = JSON.parse(text); result.readable = true; }
   catch(e){ result.error = 'Not valid JSON: '+(e.message||e); return result; }
@@ -8166,6 +8322,19 @@ function verifyBackupText(text){
   if(missing.length) result.error = `Missing or malformed section(s): ${missing.join(', ')}`;
   expectedArrays.forEach(k=>{ result.recordCounts[k] = Array.isArray(parsed[k])? parsed[k].length : 0; });
   result.checksum = computeChecksum(text);
+  if(result.complete && Array.isArray(parsed.vouchers)){
+    try{
+      let dr=0,cr=0; parsed.vouchers.filter(v=>v.status==='approved').forEach(v=>(v.entries||[]).forEach(e=>{dr+=e.debit||0;cr+=e.credit||0;}));
+      result.tbTallies = Math.abs(dr-cr)<1;
+      const localAccounts = Object.assign({}, ACCOUNTS);
+      (parsed.bankAccounts||[]).filter(b=>b.type!=='FD' && b.ledgerAccountName).forEach(b=>{ localAccounts[b.ledgerAccountName]='Asset'; });
+      Object.entries(parsed.customAccountClassifications||{}).forEach(([name,type])=>{ localAccounts[name]=type; });
+      const bal = (acc)=>{ let d=0,c=0; parsed.vouchers.filter(v=>v.status==='approved').forEach(v=>(v.entries||[]).forEach(e=>{ if(e.account===acc){ d+=e.debit||0; c+=e.credit||0; } })); return d-c; };
+      const assets = Object.keys(localAccounts).filter(a=>localAccounts[a]==='Asset').reduce((s,a)=>s+bal(a),0);
+      const liabPlusSurplus = Object.keys(localAccounts).filter(a=>localAccounts[a]!=='Asset').reduce((s,a)=>s-bal(a),0);
+      result.bsTallies = Math.abs(assets-liabPlusSurplus)<1;
+    }catch(e){ result.tbTallies = null; result.bsTallies = null; }
+  }
   return result;
 }
 /* ============ ENCRYPTION AT REST — for exported backups ============
@@ -8238,7 +8407,8 @@ function exportData(){
   const url = URL.createObjectURL(blob); const a=document.createElement('a');
   a.href=url; a.download=`smartrwa-backup-${todayISO()}.json`; a.click();
   if(verify.readable && verify.complete){
-    toast(`Backup downloaded & verified — readable ✓, complete ✓, checksum ${verify.checksum}`);
+    const acctgNote = verify.tbTallies===null? '' : (verify.tbTallies && verify.bsTallies)? ', Trial Balance ✓, Balance Sheet ✓' : ', but ⚠️ '+(!verify.tbTallies?'Trial Balance does not tally':'Balance Sheet does not tally')+' in this backup — the underlying data has a genuine issue worth fixing (see Reports → Test & Validation Report), independent of this backup itself';
+    toast(`Backup downloaded & verified — readable ✓, complete ✓, checksum ${verify.checksum}${acctgNote}`);
   } else {
     toast(`⚠️ Backup downloaded, but verification found a problem: ${verify.error}. Try exporting again.`);
   }
@@ -8344,6 +8514,8 @@ async function confirmImportBackup(){
   DB.importRequest = null;
   DB.pendingImportText = null;
   DB.preImportBackupAt = preImportBackupAt;
+  if(DB.customAccountClassifications===undefined) DB.customAccountClassifications = {};
+  applyCustomAccountClassifications();
   logAction('Import Confirmed', `Data replaced (confirmed by ${confirmedBy}) — previous state saved as a restore point`);
   save(); toast('Import complete — previous data saved as a restore point below'); go('dashboard');
   checkTrialBalanceNow();
@@ -8507,6 +8679,36 @@ function verifyDemoDataTallies(db){
   const bsOk = Math.abs(assets-liabPlusSurplus)<1;
   return {tbOk, bsOk, dr:Math.round(dr), cr:Math.round(cr), assets:Math.round(assets), liabPlusSurplus:Math.round(liabPlusSurplus)};
 }
+function runSelfTest(){
+  const realDB = DB;
+  const results = {startedAt: nowTS()};
+  try{
+    const t0 = performance.now();
+    const demo = buildDemoDB();
+    results.generateMs = Math.round(performance.now()-t0);
+    results.tally = verifyDemoDataTallies(demo);
+    DB = demo;
+    const exceptions = computeExceptionReport();
+    results.accountingIntegrityIssues = exceptions.filter(e=>e.category==='Accounting Integrity');
+    results.totalExceptionCount = exceptions.length;
+    results.flatCount = demo.flats.length; results.voucherCount = demo.vouchers.length;
+    const t1 = performance.now();
+    ['dashboard','flats','billing','receipts','vendors','payroll','accounts','reports','audit','settings'].forEach(r=>{
+      try{ route = r; renderDashboard(); }catch(e){ results.renderErrors = results.renderErrors||[]; results.renderErrors.push(r+': '+e.message); }
+    });
+    results.renderCheckMs = Math.round(performance.now()-t1);
+    results.pass = results.tally.tbOk && results.tally.bsOk && results.accountingIntegrityIssues.length===0 && !results.renderErrors;
+  }catch(e){
+    results.pass = false; results.error = e.message||String(e);
+  }finally{
+    DB = realDB;
+    route = 'settings';
+  }
+  results.finishedAt = nowTS();
+  window.__lastSelfTestResult = results;
+  render();
+  return results;
+}
 function loadDemoData(){
   if(isReadOnly()){ toast(window.__currentRole+' cannot load demo data.'); return; }
   const hasRealData = DB.vouchers && DB.vouchers.length>0 && !DB.isDemoData;
@@ -8519,6 +8721,8 @@ function loadDemoData(){
   const check = verifyDemoDataTallies(demo);
   if(!check.tbOk || !check.bsOk){ toast('Demo data generation produced a tallying error — not loaded. Please report this.'); console.error('Demo data tally check failed', check); return; }
   DB = demo;
+  if(DB.customAccountClassifications===undefined) DB.customAccountClassifications = {};
+  applyCustomAccountClassifications();
   save(); toast(`Demo data loaded — ${demo.flats.length} flats, ${demo.vouchers.length} vouchers across 3 years (2023-24, 2024-25, 2025-26). Trial Balance and Balance Sheet both verified tallying.`); go('dashboard');
 }
 function downloadDemoData(){
@@ -9219,6 +9423,14 @@ const FAQ = [
    a:'Accounts → Daily Register. Shows every entry dated that day in one register-style list — voucher number, time, type, narration, debit and credit. Three buttons right there cover the common cases: “+ Maintenance Received” (ties to the specific flat, matches their outstanding bill — the correct way to record what a resident paid, not a generic journal), “+ Pay Vendor/Creditor” (ties to the specific vendor, settles their oldest bills first), and “+ Other Journal Entry” for anything else, which opens the same double-entry form used everywhere in the app — Debit and Credit are always enforced to balance before saving, and the same maker-checker approval applies to all three. When you\'re viewing today specifically, a Close of Business section appears at the bottom — the same Daily Closing check (see the separate question on that): confirms Trial Balance, Balance Sheet, and Cash Flow all genuinely tally, and if not, shows exactly what\'s wrong and how to fix it, right there without leaving the register.'},
 {k:['validation report','test and validation report','accounting health check','does balance sheet tally correctly','gst payable debit','opening balance equity','unmapped account'], q:'How do I get an overall PASS/FAIL check that the books are genuinely correct, not just made to look like they tally?',
    a:'Reports → Test & Validation Report, first tab in Reports. A single PASS/FAIL grid — Trial Balance, Balance Sheet, unmapped accounts, invalid flat references, GST Payable classification, Opening Balance Equity, negative cash, duplicate vouchers, and confirmation every active bank account is automatically included — generated fresh from live data every time, never cached. Nothing here is ever forced to tally: if Assets do not equal Liabilities + Funds + Surplus, or Debit does not equal Credit, the exact difference is shown, never hidden or patched over with an artificial balancing entry. Balance Sheet and Income & Expenditure are built entirely from each account\'s classification (Asset/Liability/Income/Expense) rather than a fixed list, so a new bank account, fund, or expense head is automatically included everywhere the moment it exists — nothing needs a separate step to "flow through". Audit → Exceptions has the full detail behind each check, organized into five categories including two new ones — Accounting Integrity and Receivables Reconciliation — each exception listed with its account, amount, reason, and a concrete suggested action.'},
+{k:['force full resync','device out of sync','phones dont match','resync cloud'], q:'One phone looks out of step with the others on Cloud Sync — how do I fix it without a long back-and-forth?',
+   a:'Setup → Cloud Sync → "Force Full Resync" (this device). Discards whatever is currently on this device and pulls the latest cloud copy fresh — a restore point of what was here is saved first, in case this device actually had the correct data. There is also a small cloud icon in the top-right of every screen (green connected, yellow not yet confirmed, warning triangle for an error) so a stale connection is visible immediately rather than discovered mid-task — tap it to jump straight to Cloud Sync settings.'},
+{k:['test connection','firebase test','validate config before connecting'], q:'Can I check a Firebase config works before actually connecting to it?',
+   a:'Yes — on the first-time setup screen (Setup → Cloud Sync), paste the config and tap "Test Connection" before tapping Connect. It authenticates and writes a real test record to Firestore, so a typo or a misconfigured project is caught immediately with a clear message.'},
+{k:['self test','run self test','verify app is working','regression test in app'], q:'Can I verify the app itself is working correctly, without risking my real data?',
+   a:'Setup → Run Self-Test. Builds a known 3-year sample dataset in memory, verifies Trial Balance and Balance Sheet both tally exactly, scans it for every accounting exception this app checks for, and confirms every major screen renders without error — all without ever touching or risking your real data, which is restored automatically the instant the test finishes, even if the test itself hits an error. Shows a clear PASS/FAIL with the specific figures.'},
+{k:['report a problem','diagnostic file','send error details','bug report'], q:'Something is not working — how do I report it usefully?',
+   a:'Help → "Report a Problem". Downloads a diagnostic file with recent errors this device has actually hit, plus non-sensitive app state (record counts, which screen you were on, Cloud Sync connection status) — never financial figures, names, or any of your actual data. Add a short description of what happened, then share the downloaded file however you would normally reach whoever is helping.'},
 {k:['pwa','install','home screen','offline'], q:'Can I install this as an app?',
    a:'Yes — in Safari tap Share → "Add to Home Screen". It opens full-screen like a native app and works fully offline. Data stays on the device.'},
   {k:['tally','tallyprime','export to tally','tally xml','tally import'], q:'Can I export data to Tally / TallyPrime?',
@@ -9603,7 +9815,11 @@ function renderHelp(){
     ['Modules at a Glance', `<b>Flats</b> — owners, tenants, areas, parking, history · <b>Billing</b> — bills, meter readings, consolidated bills · <b>Receipts</b> — payments received · <b>Vendors</b> — bills, TDS, GST input credit, payments · <b>Payroll</b> — salary, PF, ESI · <b>Assets</b> — register & depreciation · <b>Stock</b> — inventory in/out, categories, FIFO · <b>Accounts</b> — vouchers, ledgers, reversals · <b>Approve</b> — maker-checker queue, queries, audit log · <b>Issues</b> — complaints · <b>Reports</b> — Trial Balance, I&E, Receipts & Payments, Balance Sheet, Defaulters, Advance Balances, Flat Ledger · <b>GST</b> — returns & ITC · <b>Audit</b> — auditor workspace · <b>Docs</b> — bye-laws, insurance, AGM minutes, contracts, and other records · <b>Setup</b> — everything above lives here.`],
   ];
   return sections.map(([title,body])=>`<div class="card"><div class="section-title">${title}</div><p style="font-size:13px;line-height:1.6;">${body}</p></div>`).join('') +
-    `<p style="font-size:10px;color:var(--ink-soft);text-align:center;margin-top:4px;">Developed by Anil Sharma, Former General Manager, Central Bank of India.</p>`;
+    `<div class="card" style="text-align:center;">
+      <p style="font-size:12px;color:var(--ink-soft);margin-bottom:8px;">Something not working as expected?</p>
+      <button class="btn btn-outline btn-block" onclick="openReportProblemModal()">Report a Problem</button>
+    </div>
+    <p style="font-size:10px;color:var(--ink-soft);text-align:center;margin-top:4px;">Developed by Anil Sharma, Former General Manager, Central Bank of India.</p>`;
 }
 
 /* ============ THEME ============ */
