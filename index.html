@@ -125,6 +125,14 @@ body.dark #fabChatLabel{ background:var(--surface-dark); border:1px solid var(--
 
 /* Forms */
 .field{margin-bottom:12px;}
+.fhint{font-size:11.5px; line-height:1.45; color:var(--ink-soft); margin-top:4px;}
+.fhint-bar{display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:12px; margin:0 0 10px; color:var(--ink-soft);}
+.fhint-bar button, .guide-lang button, .guide-chip{border:1px solid var(--border); background:transparent; color:inherit; border-radius:14px; padding:3px 10px; font-size:12px; cursor:pointer;}
+.fhint-bar button.on, .guide-lang button.on, .guide-chip.on{background:var(--teal); color:#fff; border-color:transparent;}
+.guide-lang{display:flex; gap:6px; margin-bottom:8px;}
+.guide-chips{display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px;}
+.guide-steps{padding-left:20px; font-size:13px; line-height:1.6; margin:0;}
+.guide-steps li{margin-bottom:6px;}
 .field label{display:block; font-size:11.5px; font-weight:600; color:var(--ink-soft); margin-bottom:5px; text-transform:uppercase; letter-spacing:.3px;}
 input,select,textarea{
   width:100%; padding:10px 11px; border:1px solid var(--border); border-radius:8px; font-size:14.5px;
@@ -1284,11 +1292,21 @@ function computeExceptionReport(){
   { const seenNo={}; DB.vouchers.forEach(v=>{ if(!v.voucherNo) return; if(seenNo[v.voucherNo]) exceptions.push({type:'Duplicate Voucher Number', category:'Internal Control', severity:'High', detail:`${v.voucherNo} appears on more than one voucher`, date:v.date}); seenNo[v.voucherNo]=true; }); }
   // Same bill paid more than its net payable
   DB.vendorBills.filter(b=>b.paid>b.netPayable+1).forEach(b=> exceptions.push({type:'Bill Overpaid', category:'Internal Control', severity:'High', detail:`${getVendor(b.vendorId)?.name} — bill dated ${b.date}: paid ₹${fmt(b.paid)} against ₹${fmt(b.netPayable)} payable`, date:b.date}));
-  // Back-dated entries — voucher date much earlier than when it was actually raised
-  DB.vouchers.filter(v=>v.makerAt).forEach(v=>{
-    const gapDays = (new Date(v.makerAt)-new Date(v.date))/86400000;
-    if(gapDays > ic.backdatedDaysThreshold) exceptions.push({type:'Back-Dated Entry', category:'Internal Control', severity:'Medium', detail:`${v.voucherNo||'#'+v.id} — dated ${v.date} but raised ${Math.round(gapDays)} days later on ${v.makerAt.slice(0,10)}`, date:v.date});
-  });
+  // Back-dated entries — voucher date much earlier than when it was actually raised.
+  // A bulk backup/archive import (years of opening data entered in one sitting) legitimately
+  // back-dates every single voucher it brings in — that is not a red flag the way one stray
+  // back-dated entry among day-to-day postings is. So: if a large share of all vouchers trip
+  // this, treat it as "this was a bulk historical import" and raise one summary exception
+  // instead of flooding the list with thousands of identical-looking rows; otherwise flag the
+  // genuine outliers individually, same as before.
+  { const backdated = DB.vouchers.filter(v=>v.makerAt && (new Date(v.makerAt)-new Date(v.date))/86400000 > ic.backdatedDaysThreshold);
+    const isBulkPattern = backdated.length>25 && DB.vouchers.length>0 && (backdated.length/DB.vouchers.length)>0.15;
+    if(isBulkPattern){
+      exceptions.push({type:'Back-Dated Entry', category:'Internal Control', severity:'Low', detail:`${backdated.length} of ${DB.vouchers.length} vouchers were raised long after their voucher date — consistent with a bulk backup/historical-data import rather than individual back-dating; review is only needed if this wasn't an intentional import`, date:todayISO()});
+    } else {
+      backdated.forEach(v=>{ const gapDays = Math.round((new Date(v.makerAt)-new Date(v.date))/86400000);
+        exceptions.push({type:'Back-Dated Entry', category:'Internal Control', severity:'Medium', detail:`${v.voucherNo||'#'+v.id} — dated ${v.date} but raised ${gapDays} days later on ${v.makerAt.slice(0,10)}`, date:v.date}); });
+    } }
   // Negative cash balance
   { const cashBal = accBalance('Cash in Hand').net; if(cashBal<0) exceptions.push({type:'Negative Cash Balance', category:'Internal Control', severity:'High', detail:`Cash in Hand shows ₹${fmt(cashBal)} — impossible in reality, check for a misposted entry`, date:todayISO()}); }
   // Unusual member credit balance (large advance relative to normal billing — possible misdirected receipt)
@@ -1319,9 +1337,18 @@ function computeExceptionReport(){
   // ===== FRAUD DETECTION (behavioural / statistical patterns) =====
   // Reversed / corrected entries
   DB.vouchers.filter(v=>v.reversed).forEach(v=> exceptions.push({type:'Reversed Entry', category:'Fraud Pattern', severity:'Medium', detail:`${v.voucherNo||'#'+v.id} — ${v.narration||''} reversed: ${v.reversalReason||''}`, date:v.date}));
-  // Same-day maker+checker (fast approval — not necessarily wrong, but worth a look)
-  DB.vouchers.filter(v=>v.status==='approved' && v.makerAt && v.checkerAt && (new Date(v.checkerAt)-new Date(v.makerAt))<5*60000).forEach(v=>
-    exceptions.push({type:'Fast Approval (<5 min)', category:'Fraud Pattern', severity:'Low', detail:`${v.voucherNo||'#'+v.id} — ${v.narration||''} approved within 5 minutes of being raised`, date:v.date}));
+  // Same-day maker+checker (fast approval — not necessarily wrong, but worth a look). Same reasoning
+  // as Back-Dated Entry above: a bulk import stages and confirms thousands of vouchers within seconds
+  // of each other by design, so that pattern across most of the ledger means "this was an import",
+  // not "the maker-checker control is being rushed" — summarise it instead of listing every voucher.
+  { const fastApproved = DB.vouchers.filter(v=>v.status==='approved' && v.makerAt && v.checkerAt && (new Date(v.checkerAt)-new Date(v.makerAt))<5*60000);
+    const approvedTotal = DB.vouchers.filter(v=>v.status==='approved').length;
+    const isBulkPattern = fastApproved.length>25 && approvedTotal>0 && (fastApproved.length/approvedTotal)>0.15;
+    if(isBulkPattern){
+      exceptions.push({type:'Fast Approval (<5 min)', category:'Fraud Pattern', severity:'Low', detail:`${fastApproved.length} of ${approvedTotal} approved vouchers were checker-confirmed within 5 minutes of being raised — consistent with a bulk backup/historical-data import rather than rushed day-to-day approvals; review is only needed if this wasn't an intentional import`, date:todayISO()});
+    } else {
+      fastApproved.forEach(v=> exceptions.push({type:'Fast Approval (<5 min)', category:'Fraud Pattern', severity:'Low', detail:`${v.voucherNo||'#'+v.id} — ${v.narration||''} approved within 5 minutes of being raised`, date:v.date}));
+    } }
   // Statistically large transactions
   const amounts = DB.vouchers.filter(v=>v.status==='approved').map(v=>v.entries.reduce((s,e)=>s+(e.debit||0),0));
   const mean = amounts.reduce((a,b)=>a+b,0)/(amounts.length||1);
@@ -2535,7 +2562,7 @@ function fmt(n){ n=Number(n)||0; return n.toLocaleString('en-IN',{maximumFractio
 function todayISO(){ return new Date().toISOString().slice(0,10); }
 function toast(msg){ const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('show'); setTimeout(()=>t.classList.remove('show'),1800); }
 function closeModal(){ document.getElementById('modalBg').classList.remove('show'); document.getElementById('modalBody').innerHTML=''; }
-function openModal(html){ document.getElementById('modalBody').innerHTML=html; document.getElementById('modalBg').classList.add('show'); }
+function openModal(html){ document.getElementById('modalBody').innerHTML=html; document.getElementById('modalBg').classList.add('show'); try{ injectFieldHints(); }catch(e){ console.error('hint inject failed', e); } }
 function flatLabel(f){ return (f.tower?f.tower+'-':'')+f.flatNo; }
 function getFlat(id){ return DB.flats.find(f=>f.id===id); }
 function getFlatCategory(f){
@@ -9262,6 +9289,8 @@ function openHealthCheckModal(){
 /* ============ HELP ============ */
 /* ============ FAQ CHATBOT ============ */
 const FAQ = [
+  {k:['hindi','english','language','tutorial','guide','hint','what to fill','how to fill','help me fill','video'], q:'Is there a step-by-step guide, in Hindi or English, on what to fill in each entry?',
+   a:'Yes. Help → "Guided Tutorial" at the top has step-by-step topics (Getting started, Flats, Billing, Receipts, Vendors, Daily Register & day close, Roles & approvals, Payroll/Assets/Stock, Cloud Sync, Reports, Year-end & backup) with an English / हिन्दी switch. Also, every entry form (receipt, voucher, vendor, bill, flat, employee, bank account and more) shows a small "what to fill" line under each field; use the buttons at the top of the form to switch English / हिन्दी / Off. The language you pick is remembered on this device.'},
   {k:['bill','generate','create bill','monthly bill','import bill','other app'], q:'How do I generate monthly bills?',
    a:'Billing → Bills has two options side by side: "Calculate in SmartRWA" (uses your charge-head rates, categories & consolidated bills) or "Import from Other App" (upload a CSV of amounts already worked out elsewhere). Both can be used in the same month, even for different flats. For one flat only, use "Bill One Flat".'},
   {k:['whatsapp','share bill','send bill','email bill'], q:'How do I send a bill on WhatsApp or email?',
@@ -9778,6 +9807,194 @@ function sendChat(){
   }
 }
 
+// ===== Guided Tutorial + "what to fill" field hints (English / Hindi) =====
+// One language setting ('en' | 'hi' | 'off') drives both: the tutorial card at the top of Help, and the
+// small hint line injected under each field whenever any entry form opens (see openModal).
+function getGuideLang(){ try{ return localStorage.getItem('smartrwa_guide_lang')||'en'; }catch(e){ return 'en'; } }
+function setGuideLang(l){ try{ localStorage.setItem('smartrwa_guide_lang', l); }catch(e){} }
+const FIELD_HINTS = {
+  f_tower:['Block/tower name or letter, e.g. A. Leave blank if the society has no towers.','ब्लॉक/टावर का नाम या अक्षर, जैसे A। टावर न हों तो खाली छोड़ें।'],
+  f_flatNo:['Flat number as per allotment, e.g. 101. Must not repeat within the same tower.','आवंटन के अनुसार फ्लैट नंबर, जैसे 101। एक ही टावर में दोहराएँ नहीं।'],
+  f_type:['Pick the flat category (e.g. 2BHK). It decides which charge rates apply.','फ्लैट की श्रेणी चुनें (जैसे 2BHK)। इसी से लागू शुल्क दरें तय होती हैं।'],
+  f_area:['Area in sq ft as per society records. Per-sqft charges are calculated from this.','सोसाइटी रिकॉर्ड के अनुसार क्षेत्रफल (वर्ग फुट)। प्रति-वर्गफुट शुल्क इसी से बनता है।'],
+  f_parking:['Number of parking slots allotted. Parking charge = slots × rate.','आवंटित पार्किंग स्लॉट की संख्या। पार्किंग शुल्क = स्लॉट × दर।'],
+  f_ownerName:['Name exactly as in the sale deed / society register. Bills and receipts show this name.','नाम वैसा ही लिखें जैसा रजिस्टर/सेल डीड में है। बिल और रसीद पर यही नाम आएगा।'],
+  f_ownerPhone:['10-digit mobile number. Used by the WhatsApp bill and reminder buttons.','10 अंकों का मोबाइल नंबर। WhatsApp बिल और रिमाइंडर बटन इसी का उपयोग करते हैं।'],
+  f_ownerEmail:['Optional. Needed only to email bills.','वैकल्पिक। केवल ईमेल से बिल भेजने के लिए चाहिए।'],
+  f_tenantName:['Fill only if a tenant lives here. Leave blank if the owner lives in the flat.','केवल तब भरें जब किराएदार रहता हो। मालिक स्वयं रहता हो तो खाली छोड़ें।'],
+  f_tenantPhone:['Tenant mobile number (optional).','किराएदार का मोबाइल नंबर (वैकल्पिक)।'],
+  f_tenantEmail:['Tenant email (optional).','किराएदार का ईमेल (वैकल्पिक)।'],
+  rc_flat:['Choose the flat that paid. Its current dues are shown in brackets.','जिस फ्लैट ने भुगतान किया उसे चुनें। बकाया राशि कोष्ठक में दिखती है।'],
+  rc_amount:['Amount actually received, in ₹. Anything above the dues is kept as advance credit.','वास्तव में मिली राशि (₹ में)। बकाया से अधिक राशि अग्रिम (advance) के रूप में जमा रहती है।'],
+  rc_date:['Date the money was actually received — change it if you are entering late.','जिस दिन पैसा मिला वह तारीख। देर से एंट्री कर रहे हों तो तारीख बदलें।'],
+  rc_acc:['Where the money went: Cash, UPI, or the society bank account.','पैसा कहाँ गया: नकद, UPI या सोसाइटी का बैंक खाता।'],
+  rc_via:['How it was paid — cheque, NEFT, etc.','भुगतान का तरीका — चेक, NEFT आदि।'],
+  rc_narr:['Add cheque number or UTR so the bank entry can be matched later.','चेक नंबर या UTR लिखें ताकि बाद में बैंक से मिलान हो सके।'],
+  vc_type:['Payment = money going out · Receipt = money coming in (not resident maintenance) · Journal = adjustment between two accounts · Contra = cash ↔ bank transfer. For resident maintenance use Receipts, not a journal, or the flat statement will not show it.','Payment = पैसा बाहर · Receipt = पैसा अंदर (निवासी मेंटेनेंस नहीं) · Journal = दो खातों के बीच समायोजन · Contra = नकद ↔ बैंक। निवासी का मेंटेनेंस Receipts से ही दर्ज करें, वरना फ्लैट स्टेटमेंट में नहीं दिखेगा।'],
+  vc_date:['Date the transaction happened. Entries in a closed year are blocked.','लेन-देन की तारीख। बंद किए गए वर्ष में एंट्री नहीं होगी।'],
+  vc_dr:['Debit = the account that receives value or the expense incurred (e.g. Repairs).','डेबिट = जिस खाते को लाभ मिला या जो खर्च हुआ (जैसे Repairs)।'],
+  vc_cr:['Credit = the account that gives value or the income earned.','क्रेडिट = जिस खाते से मूल्य गया या जो आय हुई।'],
+  vc_modeDr:['Choose Cash, UPI or the bank account that received the money.','वह नकद/UPI/बैंक खाता चुनें जिसमें पैसा आया।'],
+  vc_modeCr:['Choose Cash, UPI or the bank account the money was paid from.','वह नकद/UPI/बैंक खाता चुनें जिससे पैसा गया।'],
+  vc_amt:['Amount in ₹. Debit and credit are posted for the same amount automatically.','राशि ₹ में। डेबिट और क्रेडिट अपने-आप बराबर राशि से दर्ज होते हैं।'],
+  vc_narr:['Say what and for whom, e.g. "Electricity bill – Oct 2026". A clear narration helps the checker approve quickly.','क्या और किसके लिए लिखें, जैसे "बिजली बिल – अक्टूबर 2026"। साफ विवरण से चेकर जल्दी अनुमोदन कर पाता है।'],
+  vd_name:['Vendor or supplier name as on its invoice.','वेंडर/सप्लायर का नाम जैसा उसके बिल पर है।'],
+  vd_cat:['Type of vendor (e.g. Security, Electrician). Helps in reports.','वेंडर का प्रकार (जैसे सिक्योरिटी, इलेक्ट्रीशियन)। रिपोर्ट में काम आता है।'],
+  vd_pan:['Needed if TDS will be deducted on this vendor. Missing PAN is flagged as an exception.','इस वेंडर पर TDS कटना हो तो जरूरी। PAN न होने पर अपवाद (exception) दिखेगा।'],
+  vd_gstin:['Needed if you will claim GST input credit on its bills. Missing GSTIN is flagged.','इसके बिलों पर GST इनपुट क्रेडिट लेना हो तो जरूरी। न होने पर अपवाद दिखेगा।'],
+  vd_bank:['Vendor bank account for payments (optional).','भुगतान के लिए वेंडर का बैंक खाता (वैकल्पिक)।'],
+  vd_contact:['Phone or email of the vendor (optional).','वेंडर का फोन/ईमेल (वैकल्पिक)।'],
+  vb_vendor:['Select the vendor who sent the invoice. Add the vendor first if missing.','जिस वेंडर का बिल है उसे चुनें। सूची में न हो तो पहले वेंडर जोड़ें।'],
+  vb_desc:['What the bill is for, e.g. "Lift AMC – Q3".','बिल किस चीज़ का है, जैसे "लिफ्ट AMC – Q3"।'],
+  vb_amt:['Taxable amount BEFORE GST, exactly as on the invoice.','GST से पहले की कर-योग्य राशि, बिल के अनुसार।'],
+  vb_date:['Invoice date.','बिल की तारीख।'],
+  vb_acc:['Expense head this cost belongs to (e.g. Repairs & Maintenance).','जिस खर्च-शीर्ष में यह लागत जाएगी (जैसे Repairs & Maintenance)।'],
+  vb_item:['For stock purchases: choose the item so quantity is added to stock.','स्टॉक की खरीद हो तो आइटम चुनें ताकि मात्रा स्टॉक में जुड़े।'],
+  vb_qty:['Quantity purchased.','खरीदी गई मात्रा।'],
+  vb_rate:['Price per unit before GST.','GST से पहले प्रति इकाई मूल्य।'],
+  vb_gstRate:['GST % shown on the invoice. Use 0 if the vendor has no GST.','बिल पर दर्शाया GST %। वेंडर GST में नहीं है तो 0।'],
+  vb_tds:['Choose a section only if TDS applies. It is deducted from the payment, and vendor PAN is needed.','TDS लागू हो तभी धारा चुनें। यह भुगतान में से कटेगा; वेंडर का PAN जरूरी है।'],
+  vp_vendor:['Vendor you are paying. Outstanding amount is shown below it.','जिस वेंडर को भुगतान कर रहे हैं। बकाया राशि नीचे दिखती है।'],
+  vp_amt:['Amount paid now. Part-payments are fine, but it should not exceed the outstanding.','अभी चुकाई राशि। आंशिक भुगतान चलेगा, पर बकाया से अधिक न हो।'],
+  vp_date:['Date the payment was made.','भुगतान की तारीख।'],
+  gb_period:['The month/period these bills are for.','बिल किस माह/अवधि के हैं।'],
+  gb_due:['Last date to pay without late charges.','बिना विलंब शुल्क के भुगतान की अंतिम तारीख।'],
+  ib_flat:['The single flat to bill.','जिस एक फ्लैट का बिल बनाना है।'],
+  ib_period:['The month/period this bill is for.','यह बिल किस माह/अवधि का है।'],
+  ib_due:['Last date to pay without late charges.','बिना विलंब शुल्क के भुगतान की अंतिम तारीख।'],
+  ot_flat:['The flat being charged.','जिस फ्लैट पर शुल्क लग रहा है।'],
+  ot_desc:['What the one-time charge is for, e.g. "Transfer fee", "Penalty".','एकमुश्त शुल्क किसलिए, जैसे "ट्रांसफर फीस", "जुर्माना"।'],
+  ot_amt:['Amount in ₹ before GST (if any).','राशि ₹ में (GST से पहले, यदि लागू)।'],
+  ot_date:['Date the charge is raised.','शुल्क लगाने की तारीख।'],
+  ot_due:['Last date to pay.','भुगतान की अंतिम तारीख।'],
+  ot_acc:['Income head where this will be recorded.','वह आय-शीर्ष जिसमें यह दर्ज होगा।'],
+  ot_gstRate:['GST % if applicable, else 0.','लागू हो तो GST %, नहीं तो 0।'],
+  em_name:['Employee full name.','कर्मचारी का पूरा नाम।'],
+  em_desig:['Job title, e.g. Security Guard.','पदनाम, जैसे सिक्योरिटी गार्ड।'],
+  em_doj:['Date of joining.','नौकरी शुरू होने की तारीख।'],
+  em_basic:['Monthly basic salary in ₹.','मासिक मूल वेतन (₹)।'],
+  em_hra:['Monthly HRA in ₹ (0 if none).','मासिक HRA (₹) — नहीं हो तो 0।'],
+  em_other:['Other fixed monthly allowances in ₹.','अन्य निश्चित मासिक भत्ते (₹)।'],
+  ba_type:['Savings, Current, or Fixed Deposit.','बचत, चालू या फिक्स्ड डिपॉजिट।'],
+  ba_name:['Name of the bank.','बैंक का नाम।'],
+  ba_num:['Account or FD number. It is shown masked elsewhere.','खाता/FD नंबर। अन्यत्र यह छिपा हुआ दिखता है।'],
+  ba_fund:['Which society fund this belongs to (General, Sinking, Corpus, Other).','यह सोसाइटी के किस फंड का है (General, Sinking, Corpus, Other)।'],
+  ba_amt:['Current balance as per the passbook or bank statement.','पासबुक/बैंक स्टेटमेंट के अनुसार वर्तमान बैलेंस।'],
+  ba_rate:['Interest rate % per year (FDs).','वार्षिक ब्याज दर % (FD के लिए)।'],
+  ba_maturity:['FD maturity date.','FD की परिपक्वता तिथि।'],
+  cp_flat:['Flat raising the issue.','जिस फ्लैट की शिकायत है।'],
+  cp_cat:['Type of issue (plumbing, lift, etc.).','समस्या का प्रकार (प्लंबिंग, लिफ्ट आदि)।'],
+  cp_desc:['Describe the problem briefly and clearly.','समस्या संक्षेप में और साफ लिखें।'],
+  cp_status:['Update as work progresses: Open → In Progress → Resolved.','काम के साथ अपडेट करें: Open → In Progress → Resolved।'],
+  cp_assign:['Person or vendor responsible for fixing it.','जिम्मेदार व्यक्ति या वेंडर।'],
+  ch_name:['Name of the charge, e.g. Maintenance, Water, Sinking Fund.','शुल्क का नाम, जैसे मेंटेनेंस, पानी, सिंकिंग फंड।'],
+  ch_mode:['How it is billed: per sqft, fixed, per parking slot, or by meter reading.','बिल कैसे बनेगा: प्रति वर्गफुट, निश्चित, प्रति पार्किंग स्लॉट या मीटर रीडिंग से।'],
+  ch_meterType:['For meter-based charges: Water, DG, or Electricity.','मीटर आधारित शुल्क के लिए: पानी, DG या बिजली।'],
+  ch_rate:['Default rate in ₹. Category-wise overrides can be set later.','डिफ़ॉल्ट दर (₹)। श्रेणी-वार दर बाद में बदली जा सकती है।'],
+  ch_acc:['Income head where this charge is recorded.','वह आय-शीर्ष जिसमें यह शुल्क दर्ज होगा।'],
+  ch_gstRate:['GST % if applicable, else 0.','लागू हो तो GST %, नहीं तो 0।'],
+  fo_date:['Cut-off date: balances should be as on this date, usually the day before you start using the app.','कट-ऑफ तारीख: शेष इसी तारीख के अनुसार हों, आमतौर पर ऐप शुरू करने से एक दिन पहले की।'],
+  vo_date:['Cut-off date for vendor dues carried forward.','आगे लाए गए वेंडर बकाया की कट-ऑफ तारीख।'],
+  tb_date:['Cut-off date for the opening Trial Balance. Debits must equal credits.','शुरुआती ट्रायल बैलेंस की कट-ऑफ तारीख। डेबिट = क्रेडिट होना चाहिए।']
+};
+function injectFieldHints(){
+  const body = document.getElementById('modalBody'); if(!body || !body.querySelectorAll) return;
+  body.querySelectorAll('.fhint, .fhint-bar').forEach(n=>n.remove());
+  const lang = getGuideLang();
+  let found = false;
+  Object.keys(FIELD_HINTS).forEach(id=>{
+    const el = body.querySelector('#'+id); if(!el) return;
+    found = true;
+    if(lang==='off') return;
+    const f = el.closest ? el.closest('.field') : null; if(!f) return;
+    const d = document.createElement('div'); d.className='fhint'; d.textContent = FIELD_HINTS[id][lang==='hi'?1:0]; f.appendChild(d);
+  });
+  if(!found) return;
+  const head = body.querySelector('.modal-head');
+  const bar = document.createElement('div'); bar.className='fhint-bar';
+  const b = (l,t)=>`<button class="${lang===l?'on':''}" onclick="setHintLang('${l}')">${t}</button>`;
+  bar.innerHTML = `<span>💡 What to fill:</span>${b('en','English')}${b('hi','हिन्दी')}${b('off','Off')}`;
+  if(head && head.parentNode) head.parentNode.insertBefore(bar, head.nextSibling); else body.insertBefore(bar, body.firstChild);
+}
+function setHintLang(l){ setGuideLang(l); injectFieldHints(); }
+
+const GUIDE = [
+ {id:'start', t:['Getting started','शुरुआत करें'], s:[
+  ['Setup → Society Name: enter society name, address, financial-year start month (April by default) and total area.','Setup → Society Name में सोसाइटी का नाम, पता, वित्त वर्ष शुरू होने का माह (डिफ़ॉल्ट अप्रैल) और कुल क्षेत्रफल भरें।'],
+  ['Setup → Access: the President sets names and PINs for Accountant, Treasurer and Auditor. Everyone signs in with their own PIN.','Setup → Access: प्रेसिडेंट अकाउंटेंट, ट्रेज़रर और ऑडिटर के नाम व PIN तय करता है। हर व्यक्ति अपने PIN से लॉगिन करे।'],
+  ['Add flat categories, then Flats (one by one or CSV/Excel import), then Charge Heads.','पहले फ्लैट श्रेणियाँ, फिर Flats (एक-एक करके या CSV/Excel इम्पोर्ट), फिर Charge Heads जोड़ें।'],
+  ['Moving from another system mid-year? Use Setup → Opening Balances (flat dues, vendor dues, opening trial balance).','बीच साल में दूसरे सिस्टम से आ रहे हैं? Setup → Opening Balances (फ्लैट बकाया, वेंडर बकाया, ओपनिंग ट्रायल बैलेंस) उपयोग करें।'],
+  ['Want to practise first? Setup → Sample Data loads 3 years of demo data; remove it before real entries.','पहले अभ्यास करना है? Setup → Sample Data से 3 वर्ष का डेमो डेटा लोड करें; असली एंट्री से पहले हटा दें।']]},
+ {id:'flats', t:['Flats & charge heads','फ्लैट और शुल्क शीर्ष'], s:[
+  ['Flats → Add Flat: fill Tower, Flat No., Category, Area, Parking, then Owner details. Tenant only if one lives there.','Flats → Add Flat: टावर, फ्लैट नं., श्रेणी, क्षेत्रफल, पार्किंग और मालिक का विवरण भरें। किराएदार तभी जब रहता हो।'],
+  ['Many flats? Flats → CSV Template, fill it in Excel, then Import. Duplicates and missing data are flagged before adding.','बहुत फ्लैट हैं? Flats → CSV Template डाउनलोड करें, Excel में भरें और Import करें। डुप्लिकेट व कमी पहले ही दिखा दी जाती है।'],
+  ['Charge Heads: choose how each charge is billed — per sqft, fixed, per parking slot, or by meter. Add GST only where applicable.','Charge Heads: हर शुल्क का तरीका चुनें — प्रति वर्गफुट, निश्चित, प्रति पार्किंग या मीटर से। GST केवल जहाँ लागू हो।'],
+  ['Owner or tenant changed? Open the flat and edit the name. Check dues or advance first — the balance stays with the flat.','मालिक/किराएदार बदला? फ्लैट खोलकर नाम बदलें। पहले बकाया/अग्रिम देखें — शेष फ्लैट के साथ रहता है।']]},
+ {id:'bills', t:['Billing','बिलिंग'], s:[
+  ['Enter meter readings (water / DG / electricity) first, if you bill by meter.','यदि मीटर से बिल बनता है तो पहले मीटर रीडिंग (पानी/DG/बिजली) दर्ज करें।'],
+  ['Billing → Bills → Calculate in SmartRWA: choose Billing Period and Due Date, then generate for all flats.','Billing → Bills → Calculate in SmartRWA: बिलिंग अवधि और अंतिम तारीख चुनकर सभी फ्लैट के बिल बनाएँ।'],
+  ['Bill from another app? Use Import from Other App with a CSV of amounts. For one flat use Bill One Flat; for a one-time fee use One-Time Charge.','दूसरे ऐप से बिल हैं? Import from Other App में CSV दें। एक फ्लैट के लिए Bill One Flat; एकमुश्त शुल्क के लिए One-Time Charge।'],
+  ['Open any bill to send it on WhatsApp or email with the message pre-filled.','किसी भी बिल को खोलकर WhatsApp या ईमेल से भेजें; संदेश पहले से भरा होता है।']]},
+ {id:'receipts', t:['Receiving maintenance (daily)','मेंटेनेंस प्राप्ति (दैनिक)'], s:[
+  ['Receipts → Record Receipt (or Accounts → Daily Register → + Maintenance Received).','Receipts → Record Receipt (या Accounts → Daily Register → + Maintenance Received)।'],
+  ['Fill: Flat, Amount actually received, Date received, Received Into (Cash/UPI/Bank), and cheque no. or UTR in Narration.','भरें: फ्लैट, वास्तविक प्राप्त राशि, प्राप्ति की तारीख, Received Into (नकद/UPI/बैंक) और Narration में चेक नं./UTR।'],
+  ['It clears the oldest dues first; extra stays as advance credit. A similar recent receipt triggers a duplicate warning.','यह सबसे पुराने बकाया को पहले चुकाता है; अधिक राशि अग्रिम रहती है। मिलती-जुलती रसीद पर डुप्लिकेट चेतावनी आती है।'],
+  ['Always use Receipts for residents, never a journal — otherwise the flat statement will not show the payment.','निवासियों के लिए हमेशा Receipts का उपयोग करें, जर्नल नहीं — वरना फ्लैट स्टेटमेंट में भुगतान नहीं दिखेगा।']]},
+ {id:'vendors', t:['Vendors & payments','वेंडर और भुगतान'], s:[
+  ['Vendors → Add Vendor: name, category; add PAN (for TDS) and GSTIN (for GST credit).','Vendors → Add Vendor: नाम, श्रेणी; TDS के लिए PAN और GST क्रेडिट के लिए GSTIN जोड़ें।'],
+  ['Record the invoice: Vendor, Description, Taxable Amount before GST, Date, Expense head, GST %, and TDS section if any.','बिल दर्ज करें: वेंडर, विवरण, GST से पहले की राशि, तारीख, खर्च-शीर्ष, GST % और (यदि हो) TDS धारा।'],
+  ['Pay: Pay Vendor / Creditor → choose vendor, Amount, Date, and the account you paid from. Part-payments are fine.','भुगतान: Pay Vendor / Creditor → वेंडर, राशि, तारीख और जिस खाते से दिया वह चुनें। आंशिक भुगतान चलेगा।'],
+  ['For stock items, pick the Item and Quantity on the bill so stock updates automatically.','स्टॉक की वस्तु हो तो बिल पर Item और Quantity चुनें ताकि स्टॉक अपने-आप बढ़े।']]},
+ {id:'journal', t:['Daily Register, journals & day close','डेली रजिस्टर, जर्नल और दिन-समापन'], s:[
+  ['Accounts → Daily Register shows one day\'s entries. Use + Other Journal Entry only for adjustments with no ready-made form.','Accounts → Daily Register एक दिन की एंट्री दिखाता है। + Other Journal Entry केवल उन समायोजनों के लिए जिनका कोई तैयार फॉर्म नहीं।'],
+  ['Voucher Type: Payment = money out, Receipt = money in, Journal = adjustment, Contra = cash ↔ bank. Debit and credit post for the same amount.','Voucher Type: Payment = पैसा बाहर, Receipt = पैसा अंदर, Journal = समायोजन, Contra = नकद ↔ बैंक। डेबिट-क्रेडिट बराबर राशि से दर्ज होते हैं।'],
+  ['Write a clear Narration (what and for whom) so the checker can approve quickly.','साफ Narration (क्या और किसके लिए) लिखें ताकि चेकर जल्दी अनुमोदन करे।'],
+  ['At day end tap Close Today. It checks Trial Balance, P&L and Balance Sheet and tells you how to fix any difference.','दिन के अंत में Close Today दबाएँ। यह ट्रायल बैलेंस, P&L और बैलेंस शीट जाँचकर गड़बड़ी सुधारने का तरीका बताता है।'],
+  ['Turn Daily Closing on in Setup. If a day was skipped and a real difference exists, new entries stay blocked until it is fixed.','Setup में Daily Closing चालू करें। दिन छूटा हो और असली अंतर हो तो ठीक होने तक नई एंट्री रुकी रहती है।']]},
+ {id:'roles', t:['Roles & approvals','भूमिकाएँ और अनुमोदन'], s:[
+  ['Every accounting entry needs a second person: what the Accountant makes the Treasurer approves, and vice versa.','हर लेखा-एंट्री के लिए दूसरा व्यक्ति चाहिए: अकाउंटेंट की एंट्री ट्रेज़रर और ट्रेज़रर की अकाउंटेंट अनुमोदित करता है।'],
+  ['Open the Approve tab to review pending items; Approve or Reject with a remark.','Approve टैब में लंबित एंट्री देखें; टिप्पणी के साथ Approve या Reject करें।'],
+  ['Wrong entry already approved? Request Reversal with a reason — entries are never deleted.','गलत एंट्री अनुमोदित हो चुकी? कारण के साथ Request Reversal करें — एंट्री कभी डिलीट नहीं होती।'],
+  ['President has read-only access to transactions and manages access and Cloud Sync. Auditor can view and raise observations.','प्रेसिडेंट के पास लेन-देन में केवल देखने की अनुमति है और वह एक्सेस व Cloud Sync संभालता है। ऑडिटर देख सकता है और आपत्तियाँ दर्ज कर सकता है।']]},
+ {id:'others', t:['Payroll, assets & stock','वेतन, संपत्ति और स्टॉक'], s:[
+  ['Payroll: add each employee (Basic, HRA, Other), then run payroll for the month.','Payroll: हर कर्मचारी जोड़ें (Basic, HRA, Other), फिर माह का वेतन चलाएँ।'],
+  ['Assets: register each asset with purchase details and AMC dates to get renewal reminders.','Assets: हर संपत्ति खरीद विवरण और AMC तारीखों के साथ दर्ज करें ताकि रिन्यूअल रिमाइंडर मिलें।'],
+  ['Stock → Transactions records both purchases and issues of items.','Stock → Transactions में वस्तुओं की खरीद और निर्गम दोनों दर्ज होते हैं।'],
+  ['Bank & FD accounts: Setup → Bank & FD Accounts; reconcile each month with your bank statement.','बैंक व FD खाते: Setup → Bank & FD Accounts; हर माह बैंक स्टेटमेंट से मिलान करें।']]},
+ {id:'sync', t:['Cloud Sync (many devices)','क्लाउड सिंक (कई फोन)'], s:[
+  ['Only the President sets up or changes Cloud Sync: Setup → Cloud Sync, connect with the access code.','Cloud Sync केवल प्रेसिडेंट सेट या बदलता है: Setup → Cloud Sync, एक्सेस कोड से जोड़ें।'],
+  ['Tap Copy Setup Code and send it to the others. On their device they paste it once — no retyping.','Copy Setup Code दबाकर बाकी लोगों को भेजें। उनके फोन पर एक बार पेस्ट करें — दोबारा टाइप नहीं करना।'],
+  ['Check the header sync icon: green = connected and synced. If devices disagree, use Force Full Resync.','हेडर का सिंक आइकन देखें: हरा = जुड़ा और सिंक। फोनों में अंतर हो तो Force Full Resync करें।'],
+  ['If it shows a permissions error, the Firebase rules need fixing; use Test Connection first.','अनुमति त्रुटि दिखे तो Firebase नियम ठीक करने होंगे; पहले Test Connection चलाएँ।']]},
+ {id:'reports', t:['Reports & checking','रिपोर्ट और जाँच'], s:[
+  ['Reports has Trial Balance, Income & Expenditure, Receipts & Payments, Balance Sheet, Defaulters, Budget vs Actual and more.','Reports में ट्रायल बैलेंस, आय-व्यय, प्राप्ति-भुगतान, बैलेंस शीट, डिफॉल्टर, बजट बनाम वास्तविक आदि हैं।'],
+  ['Statement of Account: pick a flat owner, supplier, or any P&L / Balance Sheet head and a date range.','Statement of Account: फ्लैट मालिक, सप्लायर या कोई भी P&L/बैलेंस शीट शीर्ष और तारीख सीमा चुनें।'],
+  ['Reports → Diagnose Tallying and Test & Validation Report check that everything balances and name any cause.','Reports → Diagnose Tallying और Test & Validation Report जाँचते हैं कि सब मिल रहा है और कारण बताते हैं।'],
+  ['Export to Tally: Reports → Export to Tally gives Masters and Vouchers XML files.','Tally में निर्यात: Reports → Export to Tally से Masters और Vouchers XML फाइलें मिलती हैं।']]},
+ {id:'year', t:['Year-end & backup','वर्षांत और बैकअप'], s:[
+  ['When nothing is pending, Setup → Financial Year → Request Closing; the other editor confirms.','कुछ लंबित न हो तो Setup → Financial Year → Request Closing; दूसरा एडिटर पुष्टि करता है।'],
+  ['Correction needed before audit? Request Reopen with a reason (latest closed year only).','ऑडिट से पहले सुधार चाहिए? कारण देकर Request Reopen करें (केवल सबसे हाल का बंद वर्ष)।'],
+  ['After audit, the Auditor proposes Audit Lock and the President confirms — this can never be undone.','ऑडिट के बाद ऑडिटर Audit Lock प्रस्तावित करता है और प्रेसिडेंट पुष्टि करता है — इसे कभी वापस नहीं किया जा सकता।'],
+  ['Archive a closed year to a separate file; restoring that file shows only that year.','बंद वर्ष को अलग फाइल में Archive करें; उस फाइल को रिस्टोर करने पर केवल वही वर्ष दिखेगा।'],
+  ['Export a backup from Setup → Data regularly and keep copies outside the phone.','Setup → Data से नियमित बैकअप निकालें और प्रतियाँ फोन के बाहर रखें।']]}
+];
+function renderGuidedTutorialCard(){
+  const lang = getGuideLang()==='hi' ? 'hi' : 'en';
+  const li = lang==='hi'?1:0;
+  const cur = window.__guideTopic && GUIDE.find(g=>g.id===window.__guideTopic) ? window.__guideTopic : GUIDE[0].id;
+  const topic = GUIDE.find(g=>g.id===cur);
+  const chips = GUIDE.map(g=>`<button class="guide-chip ${g.id===cur?'on':''}" onclick="setGuideTopic('${g.id}')">${g.t[li]}</button>`).join('');
+  const steps = topic.s.map((s,i)=>`<li>${s[li]}</li>`).join('');
+  return `<div class="card"><div class="section-title">${lang==='hi'?'उपयोग गाइड (चरण-दर-चरण)':'Guided Tutorial (step by step)'}</div>
+    <div class="guide-lang"><button class="${lang==='en'?'on':''}" onclick="setGuideLangUI('en')">English</button><button class="${lang==='hi'?'on':''}" onclick="setGuideLangUI('hi')">हिन्दी</button></div>
+    <div class="guide-chips">${chips}</div>
+    <ol class="guide-steps">${steps}</ol>
+    <p style="font-size:11.5px;color:var(--ink-soft);margin-top:8px;">${lang==='hi'?'💡 हर एंट्री फॉर्म में हर खाने के नीचे "क्या भरें" संकेत दिखते हैं। भाषा यहीं से बदलें या फॉर्म में Off करें।':'💡 Every entry form also shows a small "what to fill" hint under each field. Switch the language here, or turn hints Off inside any form.'}</p></div>`;
+}
+function refreshGuideCard(){ const w=document.getElementById('guideCardWrap'); if(w) w.innerHTML = renderGuidedTutorialCard(); }
+function setGuideTopic(id){ window.__guideTopic=id; refreshGuideCard(); }
+function setGuideLangUI(l){ setGuideLang(l); refreshGuideCard(); }
+
 function renderHelp(){
   const sections = [
     ['Getting Started', `1. Add your <b>Flat Categories</b> (Setup) and <b>Flats</b> (or bulk-import via CSV).<br>
@@ -9814,7 +10031,7 @@ function renderHelp(){
     ['Cloud Sync — Syncing Across Devices', `Off by default; the app works fully offline exactly as always unless you turn this on. Setup → Cloud Sync lets an entry made on one device appear on every other device using the same access code, within seconds when both are online. What you need: your own free Firebase project (Google's, not this app's) — go to console.firebase.google.com, sign in with any Google account, click "Add project", give it any name, and once created, click the "</>" (web app) icon to register a web app and get a config snippet — that whole JSON object (starting with <code>{"apiKey": ...}</code>) is what gets pasted into Setup → Cloud Sync here. You will also need to turn on two things in that Firebase project: Firestore Database (Build → Firestore Database → Create database) and Anonymous sign-in (Build → Authentication → Sign-in method → enable Anonymous). Then set a Society Access Code here — any shared secret at least 6 characters, the same one entered on every device that should sync together — and tap Connect. Two honest limits, not glossed over: sync is "last write wins" on the whole dataset, not a per-field merge, so two people saving at the exact same instant on two devices could have one save overwrite the other's; and security here is the access code plus anonymous sign-in, reasonable for a small private group but not equivalent to individual logins. If sync ever fails to connect (no internet, wrong config), the app keeps working offline via its own local storage regardless — nothing about the existing offline mode is put at risk by trying this.`],
     ['Modules at a Glance', `<b>Flats</b> — owners, tenants, areas, parking, history · <b>Billing</b> — bills, meter readings, consolidated bills · <b>Receipts</b> — payments received · <b>Vendors</b> — bills, TDS, GST input credit, payments · <b>Payroll</b> — salary, PF, ESI · <b>Assets</b> — register & depreciation · <b>Stock</b> — inventory in/out, categories, FIFO · <b>Accounts</b> — vouchers, ledgers, reversals · <b>Approve</b> — maker-checker queue, queries, audit log · <b>Issues</b> — complaints · <b>Reports</b> — Trial Balance, I&E, Receipts & Payments, Balance Sheet, Defaulters, Advance Balances, Flat Ledger · <b>GST</b> — returns & ITC · <b>Audit</b> — auditor workspace · <b>Docs</b> — bye-laws, insurance, AGM minutes, contracts, and other records · <b>Setup</b> — everything above lives here.`],
   ];
-  return sections.map(([title,body])=>`<div class="card"><div class="section-title">${title}</div><p style="font-size:13px;line-height:1.6;">${body}</p></div>`).join('') +
+  return `<div id="guideCardWrap">${renderGuidedTutorialCard()}</div>` + sections.map(([title,body])=>`<div class="card"><div class="section-title">${title}</div><p style="font-size:13px;line-height:1.6;">${body}</p></div>`).join('') +
     `<div class="card" style="text-align:center;">
       <p style="font-size:12px;color:var(--ink-soft);margin-bottom:8px;">Something not working as expected?</p>
       <button class="btn btn-outline btn-block" onclick="openReportProblemModal()">Report a Problem</button>
