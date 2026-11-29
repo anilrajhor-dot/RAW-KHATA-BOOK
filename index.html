@@ -2214,6 +2214,7 @@ function blockIfPeriodClosed(dateISO){
     toast(`${dateISO} falls in a closed accounting period (up to ${lockEnd}) — this can't be posted. ${reopenHint}`);
     return true;
   }
+  if(blockIfBooksDifference()) return true;
   return false;
 }
 const VOUCHER_NO_PREFIX = {Journal:'JV', Receipt:'RCT', VendorPayment:'VPY', Payroll:'PAY', Payment:'PMT'};
@@ -2614,6 +2615,79 @@ function flatLedgerBalance(flatId, uptoDate){
 }
 function actorName(){ return DB.security.names[window.__currentRole] || ''; }
 function actorLabel(role, name){ return name? `${role} (${name})` : role; }
+/* ============ DIFFERENCE GATE ============
+   No entry may be posted or approved while there is a difference: either inside the entry itself
+   (debits != credits, bad amounts, unmapped account) or in the books already (Trial Balance /
+   Balance Sheet / Cash Flow not tallying). A pop-up gives the reason and a Fix button. */
+window.__allowRoundFix = false; window.__rectifying = false;
+function entryProblems(v){
+  const out=[]; const es=(v&&v.entries)||[];
+  if(!es.length){ out.push({code:'empty', reason:'This entry has no debit/credit lines.', fix:'Add the lines and try again.'}); return out; }
+  let dr=0, cr=0;
+  es.forEach(e=>{
+    const d=Number(e.debit)||0, c=Number(e.credit)||0;
+    if(d<0||c<0||isNaN(d)||isNaN(c)) out.push({code:'amount', reason:'A line for "'+e.account+'" has an invalid (negative or non-numeric) amount.', fix:'Correct the amount.'});
+    if(d>0&&c>0) out.push({code:'both', reason:'"'+e.account+'" has both a debit and a credit on the same line.', fix:'Split it into two lines.'});
+    if(!ACCOUNTS[e.account]) out.push({code:'unmapped', account:e.account, reason:'Account "'+e.account+'" is not classified (Asset / Liability / Income / Expense), so it would be missing from the Balance Sheet.', fix:'Classify the account.'});
+    dr+=d; cr+=c;
+  });
+  const diff=Math.round((dr-cr)*100)/100;
+  if(Math.abs(diff)>=0.005){
+    const small=Math.abs(diff)<1;
+    out.push({code:small?'round':'imbalance', diff, reason:'Debits (₹'+fmt(dr)+') and Credits (₹'+fmt(cr)+') differ by ₹'+fmt(Math.abs(diff))+'.', fix: small?'Round off the ₹'+fmt(Math.abs(diff))+' difference automatically and save again.':'Review the amounts so debit equals credit.'});
+  }
+  return out;
+}
+let __gateCache = {key:'', sections:null};
+function booksDifference(){
+  let n=0, dr=0, cr=0;
+  DB.vouchers.forEach(v=>{ if(v.status!=='approved') return; n++; v.entries.forEach(e=>{ dr+=e.debit||0; cr+=e.credit||0; }); });
+  const key=n+'|'+Math.round(dr*100)+'|'+Math.round(cr*100)+'|'+(DB.bankAccounts?DB.bankAccounts.length:0);
+  if(__gateCache.key!==key){
+    let bad=[]; try{ bad=coreTallyingClean().filter(s=>!s.ok); }catch(e){ console.error('gate diag failed',e); }
+    __gateCache={key, sections:bad};
+  }
+  return __gateCache.sections;
+}
+function blockIfBooksDifference(){
+  if(window.__rectifying) return false;
+  const bad=booksDifference();
+  if(!bad||!bad.length) return false;
+  showDifferencePopup([{code:'books', reason:'The books already show a difference: '+bad.map(s=>s.title+' — '+s.summary).join('; ')+'.', fix:'Open Diagnose Tallying and correct it (a manual Journal rectification is still allowed).'}]);
+  return true;
+}
+function showDifferencePopup(problems, ctx){
+  if(!problems||!problems.length) return;
+  const old=document.getElementById('diffGateOverlay'); if(old) old.remove();
+  const p=problems[0];
+  const ov=document.createElement('div'); ov.id='diffGateOverlay';
+  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99999;display:flex;align-items:center;justify-content:center;padding:16px;';
+  const esc=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;');
+  const label={round:'Fix: Round off & allow',unmapped:'Fix: Classify account',books:'Fix: Open Diagnosis'}[p.code]||'Fix: Review entry';
+  ov.innerHTML='<div style="background:var(--surface,#fff);color:var(--ink,#222);max-width:420px;width:100%;border-radius:12px;padding:16px;border-left:5px solid var(--brick,#b33);box-shadow:0 10px 40px rgba(0,0,0,.4);max-height:85vh;overflow:auto;">'
+   +'<h3 style="margin:0 0 8px;color:var(--brick,#b33);font-size:16px;">⛔ Entry not completed — difference found</h3>'
+   +problems.map(x=>'<div style="font-size:13px;margin-bottom:6px;"><b>Reason:</b> '+esc(x.reason)+'</div>').join('')
+   +'<div style="font-size:12px;margin-top:6px;padding:6px 8px;background:var(--amber-soft,#fff3cd);border-radius:6px;"><b>How to fix:</b> '+esc(p.fix)+'</div>'
+   +'<div style="display:flex;gap:8px;margin-top:12px;"><button class="btn btn-primary" id="diffGateFix" style="flex:1;">'+label+'</button><button class="btn btn-outline" id="diffGateClose">Close</button></div></div>';
+  document.body.appendChild(ov);
+  const close=()=>{ const o=document.getElementById('diffGateOverlay'); if(o) o.remove(); };
+  document.getElementById('diffGateClose').onclick=close;
+  document.getElementById('diffGateFix').onclick=function(){
+    close();
+    if(p.code==='round'){ window.__allowRoundFix=true; toast('Rounding allowed — tap Save again.'); }
+    else if(p.code==='unmapped'){ openClassifyAccountModal(p.account); }
+    else if(p.code==='books'){ closeModal(); go('reports','diagnose'); }
+  };
+}
+function autoRoundEntry(v){
+  const es=v.entries; let dr=0,cr=0; es.forEach(e=>{dr+=e.debit||0; cr+=e.credit||0;});
+  const diff=Math.round((dr-cr)*100)/100; if(Math.abs(diff)<0.005||Math.abs(diff)>=1) return;
+  const side = diff>0?'credit':'debit'; // short side
+  let best=null; es.forEach(e=>{ if((e[side]||0)>0 && (!best||e[side]>best[side])) best=e; });
+  if(!best) return;
+  best[side]=Math.round(((best[side]||0)+Math.abs(diff))*100)/100;
+  v.roundOff=Math.abs(diff);
+}
 function addVoucher(v){
   v.date = v.date||todayISO();
   if(isPeriodClosed(v.date)){
@@ -2625,6 +2699,9 @@ function addVoucher(v){
     return null;
   }
   if(blockIfDailyClosingOwed()) return null;
+  if(window.__allowRoundFix){ autoRoundEntry(v); window.__allowRoundFix=false; }
+  { const probs=entryProblems(v); if(probs.length){ showDifferencePopup(probs); return null; } }
+  if(v.type!=='Journal'||!v.rectification){ if(blockIfBooksDifference()) return null; }
   v.id = nextId('voucher'); v.voucherNo = nextVoucherNo(v.type, v.date);
   v.status = 'pending'; v.maker = window.__currentRole; v.makerName = actorName(); v.makerAt = nowTS();
   v.checker = null; v.checkerName=''; v.checkerAt = null; v.checkerNote = '';
@@ -2823,6 +2900,8 @@ function checkTrialBalanceNow(){
 function approveVoucherCore(id, note){
   const v = DB.vouchers.find(x=>x.id===id); if(!v) return false;
   if(!canApprove(v)) return false;
+  { const probs=entryProblems(v).filter(x=>x.code!=='round'||true); if(probs.length){ showDifferencePopup(probs); return false; } }
+  if(!v.rectification && blockIfBooksDifference()) return false;
   v.status='approved'; v.checker=window.__currentRole; v.checkerName=actorName(); v.checkerAt=nowTS(); v.checkerNote=note||'';
   v.verificationCode = computeVoucherVerificationCode(v);
   applyApprovalSideEffects(v);
@@ -2833,7 +2912,7 @@ function approveVoucherCore(id, note){
 function approveVoucher(id, note){
   const v = DB.vouchers.find(x=>x.id===id); if(!v) return;
   if(!canApprove(v)){ toast(v.maker===window.__currentRole? 'You cannot approve your own entry — needs a different role.' : 'Not permitted'); return; }
-  approveVoucherCore(id, note);
+  if(!approveVoucherCore(id, note)) return;
   save(); render(); toast('Approved & posted to ledger');
 }
 function authoriseTicked(){
@@ -4563,6 +4642,10 @@ function toggleVoucherFields(){
   crLabel.textContent = isReceipt? 'Credit Account (income/liability received)':'Credit Account';
 }
 function saveVoucher(){
+  const __t=document.getElementById('vc_type'); window.__rectifying = !!(__t && __t.value==='Journal');
+  try{ return saveVoucherInner(); } finally { window.__rectifying=false; }
+}
+function saveVoucherInner(){
   if(!canEdit()) return;
   const type=document.getElementById('vc_type').value, date=document.getElementById('vc_date').value;
   if(blockIfPeriodClosed(date)) return;
@@ -4577,7 +4660,8 @@ function saveVoucher(){
   const dupVoucher = DB.vouchers.find(v=>v.status!=='rejected' && v.type===type && v.entries.some(e=>e.account===dr&&Math.abs((e.debit||0)-amt)<1) && v.entries.some(e=>e.account===cr&&Math.abs((e.credit||0)-amt)<1) && daysBetween(v.date,date)<=3);
   if(dupVoucher && !confirm(`A similar ${type.toLowerCase()} of ₹${fmt(amt)} between the same two accounts was already recorded on ${dupVoucher.date} (${dupVoucher.voucherNo||'#'+dupVoucher.id}). This could be a duplicate voucher.\n\nContinue anyway?`)) return;
   if(!checkCashGuard([{account:dr,debit:amt,credit:0},{account:cr,debit:0,credit:amt}], date)) return;
-  addVoucher({type,date,narration:narr,entries:[{account:dr,debit:amt,credit:0},{account:cr,debit:0,credit:amt}]});
+  const __nv = addVoucher({type,date,narration:narr,rectification:(type==='Journal'),entries:[{account:dr,debit:amt,credit:0},{account:cr,debit:0,credit:amt}]});
+  if(!__nv) return;
   save(); closeModal(); clearDraft('voucher'); toast('Voucher submitted — awaiting checker approval'); go('accounts','vouchers');
 }
 
@@ -9289,6 +9373,7 @@ function openHealthCheckModal(){
 /* ============ HELP ============ */
 /* ============ FAQ CHATBOT ============ */
 const FAQ = [
+{k:['difference','not tally','unbalanced','fix it','entry blocked','debit credit differ'], q:'What happens if an entry has a difference?', a:'No entry can be saved or approved with a difference. A pop-up shows the reason and a Fix button: small rounding (under Rs 1) can be rounded off, an unclassified account opens the classify screen, and a difference already in the books opens Diagnose Tallying. A manual Journal rectification is still allowed so you can correct it.'},
   {k:['hindi','english','language','tutorial','guide','hint','what to fill','how to fill','help me fill','video'], q:'Is there a step-by-step guide, in Hindi or English, on what to fill in each entry?',
    a:'Yes. Help → "Guided Tutorial" at the top has step-by-step topics (Getting started, Flats, Billing, Receipts, Vendors, Daily Register & day close, Roles & approvals, Payroll/Assets/Stock, Cloud Sync, Reports, Year-end & backup) with an English / हिन्दी switch. Also, every entry form (receipt, voucher, vendor, bill, flat, employee, bank account and more) shows a small "what to fill" line under each field; use the buttons at the top of the form to switch English / हिन्दी / Off. The language you pick is remembered on this device.'},
   {k:['bill','generate','create bill','monthly bill','import bill','other app'], q:'How do I generate monthly bills?',
